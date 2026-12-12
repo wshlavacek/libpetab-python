@@ -435,6 +435,20 @@ class BnglModel(Model):
         # Only the seed species are known without network generation.
         return id_ in self._bng.species
 
+    def _similar_seed_species(self, id_: str) -> list[str]:
+        """Seed species names that differ from ``id_`` only in the order of
+        components or molecules, or in a ``$``.
+
+        For messages only: species have to be named exactly as BNG names
+        them.
+        """
+        key = _species_order_key(id_)
+        return sorted(
+            name
+            for name in self._bng.species
+            if name != id_ and _species_order_key(name) == key
+        )
+
     def is_valid(self) -> bool:
         """Check whether ``BNG2.pl`` can read the model.
 
@@ -683,6 +697,34 @@ def _parse_bng_xml(xml_file: Path, text: str) -> _BngModelInfo:
             for s in elements("ListOfSpecies Species")
         },
     )
+
+
+def _is_species_name(id_: str) -> bool:
+    """Whether ``id_`` is written like a BNGL species name.
+
+    Species names always contain parentheses (e.g., ``A()``,
+    ``@c::A(b!1).B(a!1)``); names of other BNGL model entities never do.
+    """
+    return "(" in id_
+
+
+def _species_order_key(name: str) -> str:
+    """``name`` with the components of each molecule and the molecules
+    sorted, and without ``$`` or compartments. Bond labels are not
+    renumbered.
+
+    BNG writes the ``$`` of a fixed species after a compartment prefix
+    (``@c::$B(a)``), and a compartment as a prefix, where users may write
+    ``$@c::B(a)`` or ``B(a)@c``.
+    """
+    molecules = []
+    name = re.sub(r"@\w+(::)?", "", name.replace("$", ""))
+    for molecule in name.split("."):
+        if match := re.fullmatch(r"([^(]*\()([^)]*)(\).*)", molecule):
+            head, components, tail = match.groups()
+            molecule = head + ",".join(sorted(components.split(","))) + tail
+        molecules.append(molecule)
+    return ".".join(sorted(molecules))
 
 
 def _locate_bng2() -> str | None:

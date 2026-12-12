@@ -15,6 +15,7 @@ from pathlib import Path
 import pandas as pd
 import sympy as sp
 
+from .._models import MODEL_TYPE_BNGL
 from .._models._entities import EntityCategory, EntityDynamics, EntityInfo
 from ..v2.C import *
 from .core import PriorDistribution, Problem
@@ -24,6 +25,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "CheckAllParametersPresentInParameterTable",
     "CheckArrayDataFiles",
+    "CheckBnglSpecies",
     "CheckExperimentConditionsExist",
     "CheckExperimentTable",
     "CheckGloballyUniqueIds",
@@ -1386,6 +1388,91 @@ class CheckMappingTable(ValidationTask):
         return None
 
 
+class CheckBnglSpecies(ValidationTask):
+    """Check how a problem with BNGL models refers to species.
+
+    * A species named in the mapping table has to be a seed species of a
+      BNGL model, named exactly as BioNetGen names it (e.g., ``A(b,s~u)``
+      for ``A(s~u,b)``). Other species are only known after network
+      generation. To set the amount of a species that only the reaction
+      rules produce, it can be added to the seed species with an amount
+      of 0.
+    * Observable and noise formulas do not refer to species. Data are
+      compared to BNGL observables and functions. A ``Species`` observable
+      whose pattern is a species name gives the amount of that species.
+    """
+
+    def run(self, problem: Problem) -> ValidationIssue | None:
+        from .._models.bngl_model import _is_species_name
+
+        bngl_models = [
+            model
+            for model in problem.models
+            if model.type_id == MODEL_TYPE_BNGL
+        ]
+        if not bngl_models or not problem.mappings:
+            return None
+
+        species_aliases = {
+            m.petab_id: m.model_id
+            for m in problem.mappings
+            if m.model_id and _is_species_name(m.model_id)
+        }
+
+        errors = []
+        for petab_id, model_id in species_aliases.items():
+            if any(model.is_state_variable(model_id) for model in bngl_models):
+                continue
+            error = (
+                f"The mapping table maps `{petab_id}` to `{model_id}`, "
+                "which is not a seed species of the BNGL model"
+                + ("s" if len(bngl_models) > 1 else "")
+                + "."
+            )
+            if similar := sorted(
+                {
+                    name
+                    for model in bngl_models
+                    for name in model._similar_seed_species(model_id)
+                }
+            ):
+                error += (
+                    " BioNetGen names the seed species "
+                    + ", ".join(f"`{name}`" for name in similar)
+                    + "."
+                )
+            else:
+                error += (
+                    " If it is a species that only the reaction rules "
+                    "produce, add it to the seed species with an amount "
+                    "of 0."
+                )
+            errors.append(error)
+
+        for observable in problem.observables:
+            for column, formula in (
+                ("observableFormula", observable.formula),
+                ("noiseFormula", observable.noise_formula),
+            ):
+                if formula is None:
+                    continue
+                for symbol in sorted(map(str, formula.free_symbols)):
+                    if (species := species_aliases.get(symbol)) is not None:
+                        errors.append(
+                            f"The {column} of `{observable.id}` refers to "
+                            f"the species `{species}` (as `{symbol}`). Data "
+                            "are compared to BNGL observables and "
+                            "functions; for the amount of a species, add a "
+                            "`Species` observable whose pattern is the "
+                            f"species name, e.g., `Species {symbol} "
+                            f"{species}`."
+                        )
+
+        if errors:
+            return ValidationError("\n".join(errors))
+        return None
+
+
 def get_valid_parameters_for_parameter_table(
     problem: Problem,
 ) -> set[str]:
@@ -1618,6 +1705,7 @@ default_validation_tasks = [
     CheckPriorDistribution(),
     CheckInitialChangeSymbols(),
     CheckMappingTable(),
+    CheckBnglSpecies(),
 ]
 
 # Import SciML validation from sciml_lint at the end to avoid circular
