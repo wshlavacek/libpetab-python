@@ -27,6 +27,7 @@ from __future__ import annotations
 import functools
 import itertools
 import logging
+import math
 import os
 import re
 import shutil
@@ -436,17 +437,19 @@ class BnglModel(Model):
         return id_ in self._bng.species
 
     def _similar_seed_species(self, id_: str) -> list[str]:
-        """Seed species names that differ from ``id_`` only in the order of
-        components or molecules, or in a ``$``.
+        """The seed species that ``id_`` writes in another way, e.g., with
+        another order of components or molecules, other bond labels, or a
+        compartment suffix instead of a prefix.
 
         For messages only: species have to be named exactly as BNG names
         them.
         """
-        key = _species_order_key(id_)
+        if (key := _species_key(id_)) is None:
+            return []
         return sorted(
             name
             for name in self._bng.species
-            if name != id_ and _species_order_key(name) == key
+            if name != id_ and _species_key(name) == key
         )
 
     def is_valid(self) -> bool:
@@ -523,7 +526,7 @@ class _BngModelInfo:
     :ivar parameters: Parameter names and their expressions. Without the
         parameters that BNG treats as functions.
     :ivar derived: The names of the parameters whose expressions refer to
-        other parameters.
+        other parameters (BNG's ``ConstantExpression`` parameters).
     :ivar functions: Function names (including parameters that BNG treats
         as functions) and whether the function has arguments.
     :ivar observables: Observable names.
@@ -688,15 +691,25 @@ def _parse_bng_xml(xml_file: Path, text: str) -> _BngModelInfo:
         for p in elements("ListOfParameters Parameter")
         if not generated(p.get("id"))
     }
+    # BNG types a parameter whose expression refers to other parameters
+    #  `ConstantExpression`, other parameters `Constant`
+    types = {
+        p.get("id"): p.get("type")
+        for p in elements("ListOfParameters Parameter")
+        if p.get("id") in parameters
+    }
+    if unknown := {
+        type_
+        for type_ in types.values()
+        if type_ not in ("Constant", "ConstantExpression")
+    }:
+        raise RuntimeError(
+            f"Unexpected parameter types in BioNetGen XML: {sorted(unknown)}"
+        )
     return _BngModelInfo(
         parameters=parameters,
         derived=frozenset(
-            name
-            for name, expr in parameters.items()
-            if any(
-                word in parameters and word != name
-                for word in _identifiers(expr)
-            )
+            name for name, type_ in types.items() if type_ != "Constant"
         ),
         functions={
             f.get("id"): f.find("{*}ListOfArguments/{*}Argument") is not None
@@ -719,42 +732,101 @@ def _parse_bng_xml(xml_file: Path, text: str) -> _BngModelInfo:
     )
 
 
-#: A number literal, or an identifier (group 1). Numbers are matched first,
-#: so that the exponent of ``1e3`` is not read as the identifier ``e3``.
-_TOKEN = re.compile(r"(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|([A-Za-z_]\w*)")
+#: A molecule in a species name: name, components, compartment.
+_MOLECULE = re.compile(r"(\w+)(?:\(([^()]*)\))?(?:@(\w+))?")
+#: A component of a molecule in a species name: name, state, bond label.
+_COMPONENT = re.compile(r"(\w+)(~\w+)?(?:!(\d+))?")
+#: The most orders of molecules and components :func:`_species_key` tries.
+_MAX_ORDERS = 5040
 
 
-def _identifiers(expr: str) -> set[str]:
-    """The identifiers in a BNGL math expression."""
-    return {m.group(1) for m in _TOKEN.finditer(expr) if m.group(1)}
+@functools.cache
+def _species_key(name: str) -> str | None:
+    """The same string for all ways to write a BNGL species, or ``None``
+    if ``name`` cannot be read as a species or is too symmetric to compare.
 
+    The key does not depend on the order of molecules and components, on
+    bond labels, on a ``$``, or on whether a compartment is written as a
+    prefix (``@c::A()``) or as a suffix (``A()@c``). It keeps everything
+    else (molecules, components, states, bonds, and the compartment of each
+    molecule), so species with the same key are the same species.
 
-def _is_species_name(id_: str) -> bool:
-    """Whether ``id_`` is written like a BNGL species name.
-
-    Species names always contain parentheses (e.g., ``A()``,
-    ``@c::A(b!1).B(a!1)``); names of other BNGL model entities never do.
+    For messages only: species have to be named exactly as BNG names them.
     """
-    return "(" in id_
-
-
-def _species_order_key(name: str) -> str:
-    """``name`` with the components of each molecule and the molecules
-    sorted, and without ``$`` or compartments. Bond labels are not
-    renumbered.
-
-    BNG writes the ``$`` of a fixed species after a compartment prefix
-    (``@c::$B(a)``), and a compartment as a prefix, where users may write
-    ``$@c::B(a)`` or ``B(a)@c``.
-    """
+    name = name.replace("$", "")
+    species_compartment = ""
+    if match := re.match(r"@(\w+)::?", name):
+        species_compartment = match.group(1)
+        name = name[match.end() :]
     molecules = []
-    name = re.sub(r"@\w+(::)?", "", name.replace("$", ""))
-    for molecule in name.split("."):
-        if match := re.fullmatch(r"([^(]*\()([^)]*)(\).*)", molecule):
-            head, components, tail = match.groups()
-            molecule = head + ",".join(sorted(components.split(","))) + tail
-        molecules.append(molecule)
-    return ".".join(sorted(molecules))
+    for text in name.split("."):
+        if not (molecule := _MOLECULE.fullmatch(text)):
+            return None
+        molecule_name, components, compartment = molecule.groups()
+        parsed = []
+        for component in components.split(",") if components else []:
+            if not (match := _COMPONENT.fullmatch(component)):
+                return None
+            parsed.append((match[1], match[2] or "", match[3] or ""))
+        molecules.append(
+            (molecule_name, compartment or species_compartment, parsed)
+        )
+    bonds = [b for _, _, parsed in molecules for _, _, b in parsed if b]
+    if any(bonds.count(bond) != 2 for bond in bonds):
+        return None
+
+    # The key is the smallest string over all orders of molecules and of
+    # components that keep them sorted by everything but bond labels.
+    def unlabeled(component: tuple[str, str, str]) -> tuple:
+        return component[0], component[1], bool(component[2])
+
+    def molecule_key(i: int) -> tuple:
+        molecule_name, compartment, parsed = molecules[i]
+        return molecule_name, compartment, sorted(map(unlabeled, parsed))
+
+    def orders(items: list, key) -> list[list]:
+        groups = [list(g) for _, g in itertools.groupby(items, key)]
+        return [
+            list(itertools.chain(*order))
+            for order in itertools.product(
+                *(itertools.permutations(group) for group in groups)
+            )
+        ]
+
+    def count(items: list, key) -> int:
+        return math.prod(
+            math.factorial(len(list(g)))
+            for _, g in itertools.groupby(items, key)
+        )
+
+    molecule_order = sorted(range(len(molecules)), key=molecule_key)
+    components = [sorted(parsed, key=unlabeled) for _, _, parsed in molecules]
+    if (
+        count(molecule_order, molecule_key)
+        * math.prod(count(parsed, unlabeled) for parsed in components)
+        > _MAX_ORDERS
+    ):
+        return None
+    keys = []
+    for order in orders(molecule_order, molecule_key):
+        for component_orders in itertools.product(
+            *(orders(components[i], unlabeled) for i in order)
+        ):
+            labels = {}
+            parts = []
+            for i, parsed in zip(order, component_orders, strict=True):
+                molecule_name, compartment, _ = molecules[i]
+                text = ",".join(
+                    f"{c}{state}"
+                    + (
+                        f"!{labels.setdefault(bond, len(labels) + 1)}"
+                        * bool(bond)
+                    )
+                    for c, state, bond in parsed
+                )
+                parts.append(f"{molecule_name}@{compartment}({text})")
+            keys.append(".".join(parts))
+    return min(keys)
 
 
 def _locate_bng2() -> str | None:

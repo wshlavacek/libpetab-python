@@ -2528,7 +2528,7 @@ class Problem:
         """
         from ..v2.lint import (
             CheckAllParametersPresentInParameterTable,
-            CheckBnglSpecies,
+            CheckBnglReferences,
             CheckGloballyUniqueIds,
             CheckMappingTable,
             CheckMeasurementModelId,
@@ -2563,7 +2563,7 @@ class Problem:
             CheckPlaceholdersOnlyUsedInOwnObservable,
             CheckUniquePrimaryKeys,
             CheckMappingTable,
-            CheckBnglSpecies,
+            CheckBnglReferences,
             CheckUnusedExperiments,
             CheckUnusedConditions,
         )

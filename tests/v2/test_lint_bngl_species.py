@@ -1,4 +1,4 @@
-"""Tests for :class:`petab.v2.lint.CheckBnglSpecies`.
+"""Tests for :class:`petab.v2.lint.CheckBnglReferences`.
 
 The species names expected here are the names BioNetGen 2.9.5 wrote for
 ``MODEL`` in the ``.net`` file of ``generate_network``, copied from that
@@ -8,12 +8,14 @@ file, not computed by the code under test.
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from petab import v2
-from petab._models.bngl_model import _locate_bng2
+from petab._models.bngl_model import BnglModel, _locate_bng2, _species_key
+from petab.v2.lint import CheckBnglReferences
 
 pytestmark = pytest.mark.skipif(
     _locate_bng2() is None, reason="BNG2.pl not available"
@@ -110,7 +112,7 @@ def lint(tmp_path: Path, model: str = MODEL, **tables: str):
 
 
 def species_errors(issues) -> list[str]:
-    return [i.message for i in issues if i.task == "CheckBnglSpecies"]
+    return [i.message for i in issues if i.task == "CheckBnglReferences"]
 
 
 def test_seed_species_as_condition_target_is_valid(tmp_path):
@@ -190,7 +192,7 @@ def test_data_are_not_compared_to_species(tmp_path, observables):
     )
     assert len(errors) == 1
     assert f"refers to the species `{SEED_B}` (as `B_free`)" in errors[0]
-    assert f"`Species B_free {SEED_B}`" in errors[0]
+    assert f"`Species B_free_amount {SEED_B}`" in errors[0]
 
 
 def test_species_observable_gives_the_species_amount(tmp_path):
@@ -221,3 +223,99 @@ def test_species_observable_gives_the_species_amount(tmp_path):
             gdat[:, header.index(f"S{i}")], cdat[:, i]
         )
         assert cdat[:, i].max() > 0
+
+
+#: Molecule types and compartments for the species of the next test.
+KEY_MODEL = """\
+begin model
+begin compartments
+  ec 3 1
+  mem 2 1 ec
+  cyt 3 1 mem
+end compartments
+begin molecule types
+  A(b,c,s~u~p)
+  B(a)
+  C(x,x)
+  L(r)
+  R(l)
+end molecule types
+begin seed species
+SEEDS
+end seed species
+end model
+"""
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("@cyt::A(b!1,c,s~p).B(a!1)", "B(a!7)@cyt.A(s~p,c,b!7)@cyt"),
+        ("@mem::L(r!1)@ec.R(l!1)", "L(r!1)@ec.R(l!1)@mem"),
+        (
+            "@cyt::C(x!1,x!2).B(a!1).B(a!2)",
+            "B(a!2)@cyt.C(x!2,x!1)@cyt.B(a!1)@cyt",
+        ),
+        ("@cyt::$C(x,x)", "C(x,x)@cyt"),
+        ("@cyt::A(b,c,s~u)", "@ec::A(b,c,s~u)"),
+        ("@cyt::A(b!1,c,s~u).B(a!1)", "@cyt::A(b,c!1,s~u).B(a!1)"),
+        ("@cyt::A(b!1,c,s~u).B(a!1)", "@cyt::A(b!1,c,s~p).B(a!1)"),
+        (
+            "@cyt::A(b!1,c!2,s~u).B(a!1).B(a!2)",
+            "B(a!1)@cyt.B(a!2)@cyt.A(c!1,b!2,s~u)@cyt",
+        ),
+        (
+            "@cyt::A(b!1,c!2,s~u).B(a!1).C(x!2,x)",
+            "@cyt::A(b!2,c!1,s~u).B(a!1).C(x!2,x)",
+        ),
+    ],
+)
+def test_species_key_agrees_with_bng(tmp_path, first, second):
+    """The hint's species key is equal for two names exactly if BNG2.pl
+    refuses them as two seed species of one model, because they are the
+    same species."""
+    (tmp_path / "m.bngl").write_text(
+        KEY_MODEL.replace("SEEDS", f"  {first} 1\n  {second} 0")
+    )
+    result = subprocess.run(  # noqa: S603
+        [shutil.which("perl"), _locate_bng2(), "m.bngl"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    same_for_bng = "isomorphic to previously defined species" in (
+        result.stdout + result.stderr
+    )
+    assert same_for_bng or result.returncode == 0, result.stdout
+    assert None not in (_species_key(first), _species_key(second))
+    assert (_species_key(first) == _species_key(second)) == same_for_bng
+
+
+def test_aliased_bngl_parameter_is_no_species(tmp_path):
+    """A BNGL parameter whose name PEtab reserves is mapped to a PEtab ID.
+    That name is not a valid PEtab ID either, but it is no species."""
+    model = MODEL.replace("end parameters", "  inf 1\nend parameters")
+    issues = lint(
+        tmp_path,
+        model=model,
+        mapping_tsv=mapping(B_free=SEED_B, inf_="inf"),
+        conditions_tsv=CONDITIONS + "c_wash\tinf_\t2\n",
+    )
+    assert not species_errors(issues), issues
+
+
+def test_neural_network_entity_is_no_species():
+    """With the SciML extension, a mapping to an entity of a neural network
+    is no species reference."""
+    pytest.importorskip("petab_sciml")
+    problem = v2.Problem(models=[BnglModel(MODEL, model_id="m")])
+    problem.add_mapping("B_free", SEED_B)
+    problem.add_mapping("net_input", "net1.inputs[0]")
+    task = CheckBnglReferences()
+    issue = task.run(problem)
+    assert issue is not None
+    assert "`net1.inputs[0]`, which is not a seed species" in issue.message
+
+    problem.extensions.sciml = SimpleNamespace()
+    assert task.run(problem) is None

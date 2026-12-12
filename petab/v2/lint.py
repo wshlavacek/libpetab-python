@@ -18,6 +18,7 @@ import sympy as sp
 from .._models import MODEL_TYPE_BNGL
 from .._models._entities import EntityCategory, EntityDynamics, EntityInfo
 from ..v2.C import *
+from ._helpers import is_valid_identifier
 from .core import PriorDistribution, Problem
 
 logger = logging.getLogger(__name__)
@@ -25,7 +26,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "CheckAllParametersPresentInParameterTable",
     "CheckArrayDataFiles",
-    "CheckBnglSpecies",
+    "CheckBnglReferences",
     "CheckExperimentConditionsExist",
     "CheckExperimentTable",
     "CheckGloballyUniqueIds",
@@ -1388,38 +1389,70 @@ class CheckMappingTable(ValidationTask):
         return None
 
 
-class CheckBnglSpecies(ValidationTask):
-    """Check how a problem with BNGL models refers to species.
+class CheckBnglReferences(ValidationTask):
+    """Check how a problem refers to the entities of its BNGL models.
 
-    * A species named in the mapping table has to be a seed species of a
-      BNGL model, named exactly as BioNetGen names it (e.g., ``A(b,s~u)``
-      for ``A(s~u,b)``). Other species are only known after network
-      generation. To set the amount of a species that only the reaction
-      rules produce, it can be added to the seed species with an amount
-      of 0.
-    * Observable and noise formulas do not refer to species. Data are
-      compared to BNGL observables and functions. A ``Species`` observable
-      whose pattern is a species name gives the amount of that species.
+    * A species that the mapping table names has to be a seed species of a
+      BNGL model, named exactly as BioNetGen names it (e.g.,
+      ``@c::A(b,s~u)`` for ``A(s~u,b)@c``). Other species are only known
+      after network generation. To set the amount of a species that only
+      the reaction rules produce, it can be added to the seed species with
+      an amount of 0.
+    * Observable and noise formulas, and the measurements' values for
+      their placeholders, do not refer to species. Data are compared to
+      BNGL observables and functions. A ``Species`` observable whose
+      pattern is a species name gives the amount of that species.
+    * Compartments are no condition targets: BioNetGen cannot change the
+      size of a compartment. A parameter that its size refers to can be
+      changed instead.
     """
 
     def run(self, problem: Problem) -> ValidationIssue | None:
-        from .._models.bngl_model import _is_species_name
-
         bngl_models = [
             model
             for model in problem.models
             if model.type_id == MODEL_TYPE_BNGL
         ]
-        if not bngl_models or not problem.mappings:
+        if not bngl_models:
             return None
+        other_models = [
+            model
+            for model in problem.models
+            if model.type_id != MODEL_TYPE_BNGL
+        ]
+
+        def other_entity(id_: str) -> bool:
+            return any(
+                model.has_entity_with_id(id_) or model.is_state_variable(id_)
+                for model in other_models
+            )
+
+        errors = []
+        targets = {
+            change.target_id
+            for condition in problem.conditions
+            for change in condition.changes
+        }
+        for target in sorted(targets):
+            if not other_entity(target) and any(
+                (info := model._get_entity(target)) is not None
+                and info.category == EntityCategory.COMPARTMENT
+                for model in bngl_models
+            ):
+                errors.append(
+                    f"A condition changes the size of the compartment "
+                    f"`{target}` of the BNGL model. BioNetGen cannot change "
+                    "the size of a compartment. Give its size by a "
+                    "parameter, and change that parameter instead."
+                )
 
         species_aliases = {
             m.petab_id: m.model_id
             for m in problem.mappings
-            if m.model_id and _is_species_name(m.model_id)
+            if _is_bngl_species_reference(
+                m.model_id, problem, bngl_models, other_entity
+            )
         }
-
-        errors = []
         for petab_id, model_id in species_aliases.items():
             if any(model.is_state_variable(model_id) for model in bngl_models):
                 continue
@@ -1449,28 +1482,104 @@ class CheckBnglSpecies(ValidationTask):
                 )
             errors.append(error)
 
+        petab_ids = (
+            set(species_aliases)
+            | {m.petab_id for m in problem.mappings}
+            | {p.id for p in problem.parameters}
+            | {o.id for o in problem.observables}
+            | {c.id for c in problem.conditions}
+            | {e.id for e in problem.experiments}
+        )
+
+        def species_reference_error(where: str, symbol: str) -> str:
+            species = species_aliases[symbol]
+            name = f"{symbol}_amount"
+            number = 1
+            while name in petab_ids or any(
+                model.has_entity_with_id(name) for model in problem.models
+            ):
+                number += 1
+                name = f"{symbol}_amount{number}"
+            return (
+                f"{where} refers to the species `{species}` (as `{symbol}`). "
+                "Data are compared to BNGL observables and functions. For "
+                "the amount of a species, add a `Species` observable whose "
+                "pattern is the species name to the model, e.g., "
+                f"`Species {name} {species}`, and refer to `{name}` "
+                "instead."
+            )
+
         for observable in problem.observables:
             for column, formula in (
-                ("observableFormula", observable.formula),
-                ("noiseFormula", observable.noise_formula),
+                (OBSERVABLE_FORMULA, observable.formula),
+                (NOISE_FORMULA, observable.noise_formula),
             ):
                 if formula is None:
                     continue
                 for symbol in sorted(map(str, formula.free_symbols)):
-                    if (species := species_aliases.get(symbol)) is not None:
+                    if symbol in species_aliases:
                         errors.append(
-                            f"The {column} of `{observable.id}` refers to "
-                            f"the species `{species}` (as `{symbol}`). Data "
-                            "are compared to BNGL observables and "
-                            "functions; for the amount of a species, add a "
-                            "`Species` observable whose pattern is the "
-                            f"species name, e.g., `Species {symbol} "
-                            f"{species}`."
+                            species_reference_error(
+                                f"The {column} of `{observable.id}`", symbol
+                            )
                         )
+
+        overrides = {}
+        for measurement in problem.measurements:
+            for column, values in (
+                (OBSERVABLE_PARAMETERS, measurement.observable_parameters),
+                (NOISE_PARAMETERS, measurement.noise_parameters),
+            ):
+                for value in values:
+                    for symbol in map(str, value.free_symbols):
+                        if symbol in species_aliases:
+                            overrides[
+                                (column, measurement.observable_id, symbol)
+                            ] = None
+        for column, observable_id, symbol in sorted(overrides):
+            errors.append(
+                species_reference_error(
+                    f"A value in {column} of a measurement of "
+                    f"`{observable_id}`",
+                    symbol,
+                )
+            )
 
         if errors:
             return ValidationError("\n".join(errors))
         return None
+
+
+def _is_bngl_species_reference(
+    model_id: str | None,
+    problem: Problem,
+    bngl_models: list,
+    other_entity: typing.Callable[[str], bool],
+) -> bool:
+    """Whether a mapping to ``model_id`` refers to a species of a BNGL
+    model.
+
+    A mapping to any name that is not a valid PEtab identifier does, unless
+    the name is an entity of another model, another entity of a BNGL model
+    (e.g., a parameter named ``inf``), or an entity of a neural network of
+    the SciML extension.
+    """
+    if not model_id or is_valid_identifier(model_id):
+        return False
+    if other_entity(model_id):
+        return False
+    if any(
+        model.has_entity_with_id(model_id)
+        and not model.is_state_variable(model_id)
+        for model in bngl_models
+    ):
+        return False
+    if problem.extensions.sciml is not None:
+        from petab_sciml import NN_ENTITY_PATTERN
+
+        if NN_ENTITY_PATTERN.match(model_id):
+            return False
+    return True
 
 
 def get_valid_parameters_for_parameter_table(
@@ -1705,7 +1814,7 @@ default_validation_tasks = [
     CheckPriorDistribution(),
     CheckInitialChangeSymbols(),
     CheckMappingTable(),
-    CheckBnglSpecies(),
+    CheckBnglReferences(),
 ]
 
 # Import SciML validation from sciml_lint at the end to avoid circular
