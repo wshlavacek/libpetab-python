@@ -468,7 +468,11 @@ class BnglModel(Model):
         """Iterate over the entities of the model.
 
         Entities are classified as BNG reads them:
-        parameters are constant model parameters;
+        parameters are model parameters, constant if their value is a
+        number or an expression of numbers, and algebraic if their value
+        is an expression of other parameters (*derived parameters*),
+        because BNG computes their value again when one of these
+        parameters changes;
         parameters that BNG treats as functions (e.g., because they refer
         to observables) and functions without arguments are algebraic
         quantities, as are observables;
@@ -518,6 +522,8 @@ class _BngModelInfo:
 
     :ivar parameters: Parameter names and their expressions. Without the
         parameters that BNG treats as functions.
+    :ivar derived: The names of the parameters whose expressions refer to
+        other parameters.
     :ivar functions: Function names (including parameters that BNG treats
         as functions) and whether the function has arguments.
     :ivar observables: Observable names.
@@ -528,6 +534,7 @@ class _BngModelInfo:
     """
 
     parameters: dict[str, str]
+    derived: frozenset[str]
     functions: dict[str, bool]
     observables: frozenset[str]
     compartments: frozenset[str]
@@ -542,7 +549,11 @@ class _BngModelInfo:
         """
         if id_ in self.parameters:
             category = EntityCategory.PARAMETER
-            dynamics = EntityDynamics.CONSTANT
+            dynamics = (
+                EntityDynamics.ALGEBRAIC
+                if id_ in self.derived
+                else EntityDynamics.CONSTANT
+            )
             native_type = "Parameter"
         elif (has_arguments := self.functions.get(id_)) is not None:
             native_type = "Function"
@@ -672,12 +683,21 @@ def _parse_bng_xml(xml_file: Path, text: str) -> _BngModelInfo:
     def elements(path: str) -> list[ET.Element]:
         return model.findall("/".join(f"{{*}}{tag}" for tag in path.split()))
 
+    parameters = {
+        p.get("id"): p.get("expr", p.get("value"))
+        for p in elements("ListOfParameters Parameter")
+        if not generated(p.get("id"))
+    }
     return _BngModelInfo(
-        parameters={
-            p.get("id"): p.get("expr", p.get("value"))
-            for p in elements("ListOfParameters Parameter")
-            if not generated(p.get("id"))
-        },
+        parameters=parameters,
+        derived=frozenset(
+            name
+            for name, expr in parameters.items()
+            if any(
+                word in parameters and word != name
+                for word in _identifiers(expr)
+            )
+        ),
         functions={
             f.get("id"): f.find("{*}ListOfArguments/{*}Argument") is not None
             for f in elements("ListOfFunctions Function")
@@ -697,6 +717,16 @@ def _parse_bng_xml(xml_file: Path, text: str) -> _BngModelInfo:
             for s in elements("ListOfSpecies Species")
         },
     )
+
+
+#: A number literal, or an identifier (group 1). Numbers are matched first,
+#: so that the exponent of ``1e3`` is not read as the identifier ``e3``.
+_TOKEN = re.compile(r"(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|([A-Za-z_]\w*)")
+
+
+def _identifiers(expr: str) -> set[str]:
+    """The identifiers in a BNGL math expression."""
+    return {m.group(1) for m in _TOKEN.finditer(expr) if m.group(1)}
 
 
 def _is_species_name(id_: str) -> bool:

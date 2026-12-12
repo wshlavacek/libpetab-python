@@ -61,6 +61,7 @@ end model
 """
 
 PARAMETER = (EntityCategory.PARAMETER, EntityDynamics.CONSTANT)
+DERIVED_PARAMETER = (EntityCategory.PARAMETER, EntityDynamics.ALGEBRAIC)
 FUNCTION = (EntityCategory.OTHER_QUANTITY, EntityDynamics.ALGEBRAIC)
 NON_QUANTITY = (EntityCategory.NON_QUANTITY, None)
 COMPARTMENT = (EntityCategory.COMPARTMENT, EntityDynamics.CONSTANT)
@@ -76,8 +77,11 @@ def bngl_model() -> BnglModel:
 @pytest.mark.parametrize(
     "id_, expected, native_type",
     [
-        *((id_, PARAMETER, "Parameter") for id_ in ("a", "b", "c", "vol")),
+        *((id_, PARAMETER, "Parameter") for id_ in ("a", "c", "vol")),
         ("later", PARAMETER, "Parameter"),
+        # a parameter defined by an expression of other parameters: BNG
+        # computes its value again when they change
+        ("b", DERIVED_PARAMETER, "Parameter"),
         # parameters that BNG treats as functions: referring to an
         # observable, a function, or a parameter defined later
         *((id_, FUNCTION, "Function") for id_ in ("f", "g", "fw")),
